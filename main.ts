@@ -238,7 +238,7 @@ const SLICES = 495;
 const GOAL_COMB = 494; // the slice edges sit in positions 8..11
 
 let twistMove, flipMove, frToBrMove, sliceMove, cornerPermMove, udEdgePermMove;
-let twistSlicePrune, flipSlicePrune, cornerSlicePrune, edgeSlicePrune;
+let twistSlicePrune, flipSlicePrune, cornerSlicePrune, edgeSlicePrune, twistFlipPrune;
 
 const G1 = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16]; // U U2 U' D D2 D' R2 F2 L2 B2
 
@@ -324,6 +324,10 @@ function buildTables() {
   twistSlicePrune = bfs(2187 * SLICES, GOAL_COMB, (cur, emit) => {
     const t = (cur / SLICES) | 0, c = cur % SLICES;
     for (let m = 0; m < 18; m++) emit(twistMove[t * 18 + m] * SLICES + sliceMove[c * 18 + m]);
+  });
+  twistFlipPrune = bfs(2187 * 2048, 0, (cur, emit) => {
+    const t = (cur / 2048) | 0, f = cur % 2048;
+    for (let m = 0; m < 18; m++) emit(twistMove[t * 18 + m] * 2048 + flipMove[f * 18 + m]);
   });
   const slicePermStep = (sp, m) => frToBrMove[(GOAL_COMB * 24 + sp) * 18 + m] % 24;
   cornerSlicePrune = bfs(40320 * 24, 0, (cur, emit) => {
@@ -449,7 +453,7 @@ function enumPhase1(tw, fl, sc, depth, lastFace, path, out, maxCollect) {
     if (tw === 0 && fl === 0 && sc === GOAL_COMB) out.push(path.slice());
     return out.length >= maxCollect;
   }
-  const h = Math.max(twistSlicePrune[tw * SLICES + sc], flipSlicePrune[fl * SLICES + sc]);
+  const h = Math.max(twistSlicePrune[tw * SLICES + sc], flipSlicePrune[fl * SLICES + sc], twistFlipPrune[tw * 2048 + fl]);
   if (h > depth) return false;
   if (h === 0) return false; // goal coordinates already reached: this prefix is a
   // phase-1 solution of its own shorter length, enumerated at that depth instead
@@ -612,7 +616,7 @@ function invertSequence(moves) {
   return out;
 }
 
-function solve(facelets) {
+function solveClassic(facelets) {
   const base = parseFacelets(facelets);
   if (!base) return null;
   if (isSolvedState(base)) return [];
@@ -686,6 +690,206 @@ function solve(facelets) {
       }
     }
   }
+  return best;
+}
+
+
+// ---------------------------------------------------------------------------
+// Improvement pass: wide phase-1 collection, lookahead-ranked candidates and
+// exact phase-2 distances (BFS from the candidate meeting the exact depth<=7
+// frontier). All budgets are node counts, so results are byte-identical
+// between runs.
+// ---------------------------------------------------------------------------
+let IMP_NODES = 0;
+let IMP_BUDGET = 20000000;
+
+function lb2Of(cp, eperm, sp) {
+  const fd = frontierGet((cp * 40320 + eperm) * 24 + sp);
+  return Math.max(cornerSlicePrune[cp * 24 + sp], edgeSlicePrune[eperm * 24 + sp], fd < 0 ? FRONTIER_DEPTH + 1 : fd);
+}
+
+// Admissible phase-2 lower bound sharpened by a 3-ply lookahead in G1.
+function lookBound(cp, eperm, sp) {
+  let best = lb2Of(cp, eperm, sp);
+  let frontierArr = [[cp, eperm, sp]];
+  const seen = new Set([(cp * 40320 + eperm) * 24 + sp]);
+  for (let g = 1; g <= 3; g++) {
+    const next = [];
+    for (const [c, e, s2] of frontierArr) {
+      for (let m = 0; m < 10; m++) {
+        const gm = G1[m];
+        const c2 = cornerPermMove[c * 18 + gm];
+        const e2 = udEdgePermMove[e * 10 + m];
+        const s3 = frToBrMove[(GOAL_COMB * 24 + s2) * 18 + gm] % 24;
+        const key = (c2 * 40320 + e2) * 24 + s3;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        IMP_NODES++;
+        const b = g + lb2Of(c2, e2, s3);
+        if (b < best) best = b;
+        next.push([c2, e2, s3]);
+      }
+    }
+    frontierArr = next;
+    if (frontierArr.length === 0) break;
+  }
+  return best;
+}
+
+// Exact phase-2 distance via BFS from the candidate state; the goal side is
+// covered by the exact depth<=7 frontier. Returns the distance, or -1 when
+// the expansion cap is hit first.
+function exactPhase2(cp0, eperm0, sp0, maxDist, expandCap) {
+  const startKey = (cp0 * 40320 + eperm0) * 24 + sp0;
+  const fd0 = frontierGet(startKey);
+  let best = maxDist + 1;
+  if (fd0 >= 0 && fd0 <= maxDist) best = fd0;
+  const dist = new Map();
+  dist.set(startKey, 0);
+  let level = [startKey];
+  let expansions = 0;
+  for (let g = 0; g < best; g++) {
+    const next = [];
+    for (const key of level) {
+      const sp = key % 24;
+      const t = (key / 24) | 0;
+      const eperm = t % 40320;
+      const cp = (t / 40320) | 0;
+      if (frontierGet(key) < 0 &&
+          g + Math.max(cornerSlicePrune[cp * 24 + sp], edgeSlicePrune[eperm * 24 + sp]) >= best) continue;
+      for (let m = 0; m < 10; m++) {
+        if (++expansions > expandCap) { IMP_NODES += expansions * 4; return -1; }
+        const gm = G1[m];
+        const c2 = cornerPermMove[cp * 18 + gm];
+        const e2 = udEdgePermMove[eperm * 10 + m];
+        const s2 = frToBrMove[(GOAL_COMB * 24 + sp) * 18 + gm] % 24;
+        const k2 = (c2 * 40320 + e2) * 24 + s2;
+        if (dist.has(k2)) continue;
+        dist.set(k2, g + 1);
+        const fd = frontierGet(k2);
+        if (fd >= 0 && g + 1 + fd < best) best = g + 1 + fd;
+        next.push(k2);
+      }
+    }
+    level = next;
+    if (level.length === 0) break;
+  }
+  IMP_NODES += expansions * 4;
+  return best <= maxDist ? best : -1;
+}
+
+// attemptPhase2 restricted to one exact phase-2 depth (same merge logic).
+function attemptPhase2At(p1, cp, eperm, sp, d2, d1, bestLen) {
+  const save = p1.length ? 2 : 0;
+  if (d1 + d2 - save >= bestLen) return null;
+  const p2 = [];
+  CAP.attemptNodes = 0;
+  let ok = false;
+  try {
+    ok = dfsPhase2(cp, eperm, sp, d2, -1, p2, 0);
+  } catch (e) {
+    if (e === ATTEMPT_HIT) return null;
+    throw e;
+  }
+  if (!ok) return null;
+  let full = p1.concat(p2);
+  if (p1.length && p2.length && ((p1[p1.length - 1] / 3) | 0) === ((p2[0] / 3) | 0)) {
+    const face = (p1[p1.length - 1] / 3) | 0;
+    const q = ((p1[p1.length - 1] % 3) + 1 + (p2[0] % 3) + 1) % 4;
+    full = p1.slice(0, -1).concat(q === 0 ? [] : [face * 3 + (q - 1)], p2.slice(1));
+  }
+  return full.length < bestLen ? full : null;
+}
+
+function improveFrame(st, tw, fl, sc, bestLenIn) {
+  let best = null;
+  let bestLen = bestLenIn;
+  const byState = new Map();
+  const lb1 = Math.max(twistSlicePrune[tw * SLICES + sc], flipSlicePrune[fl * SLICES + sc]);
+  // Collection gets its own node allowance per depth; a partial collection
+  // (cut off by the allowance) is still used.
+  let collectLeft = 22000000;
+  for (let d1 = lb1; d1 <= 13 && collectLeft > 0; d1++) {
+    const raw = [];
+    const capBeforeDepth = CAP.nodes;
+    CAP.limit = capBeforeDepth + Math.min(9000000, collectLeft);
+    try { enumPhase1(tw, fl, sc, d1, -1, [], raw, 6000); } catch (e) { if (e !== CAP_HIT) throw e; }
+    collectLeft -= CAP.nodes - capBeforeDepth;
+    for (const p1 of raw) {
+      let after = st;
+      for (const m of p1) after = applyMoveToState(after, m);
+      const cp = permRank(after.cp);
+      const eperm = permRank(after.ep.slice(0, 8));
+      const sp = frToBrOf(after.ep) % 24;
+      const key = (cp * 40320 + eperm) * 24 + sp;
+      const prev = byState.get(key);
+      if (!prev || p1.length < prev.p1.length) {
+        byState.set(key, { p1, cp, eperm, sp, d1: p1.length, lb2: lb2Of(cp, eperm, sp) });
+      }
+    }
+  }
+  CAP.limit = 4000000000000;
+  let cands = [...byState.values()];
+  for (const c of cands) c.est = c.d1 + c.lb2 - (c.p1.length ? 2 : 0);
+  cands.sort((a, b) => a.est - b.est || a.d1 - b.d1);
+  cands = cands.slice(0, 800);
+  for (const c of cands) c.est = c.d1 + Math.max(c.lb2, lookBound(c.cp, c.eperm, c.sp)) - (c.p1.length ? 2 : 0);
+  cands.sort((a, b) => a.est - b.est || a.d1 - b.d1);
+  let tried = 0;
+  for (const c of cands) {
+    if (c.est >= bestLen) break;
+    if (++tried > 40) break;
+    if (IMP_NODES > IMP_BUDGET) break;
+    const maxD2 = bestLen - c.d1 + 1;
+    const dist = exactPhase2(c.cp, c.eperm, c.sp, maxD2, 800000);
+    if (dist < 0) continue;
+    if (c.d1 + dist - 2 >= bestLen) continue;
+    const capBefore = CAP.nodes;
+    const full = attemptPhase2At(c.p1.slice(), c.cp, c.eperm, c.sp, dist, c.d1, bestLen);
+    IMP_NODES += CAP.nodes - capBefore;
+    if (full && full.length < bestLen) { best = full; bestLen = full.length; }
+  }
+  return best;
+}
+
+const FRAME_ORDER = [1, 2, 0, 4, 5, 3];
+let IMP_GLOBAL_LEFT = 110000000;
+
+function solve(facelets) {
+  const classic = solveClassic(facelets);
+  const base = parseFacelets(facelets);
+  if (!base || isSolvedState(base)) return classic;
+  let best = classic;
+  let bestLen = classic ? classic.length : 100;
+  if (bestLen < 19) return best;
+  const savedLimit = CAP.limit;
+  const savedAttemptLimit = CAP.attemptLimit;
+  for (const frame of FRAME_ORDER) {
+    if (IMP_GLOBAL_LEFT <= 0) break;
+    const axis = frame % 3;
+    const inverted = frame >= 3;
+    const rot = ROT[axis];
+    let st = axis === 0 ? base : parseFacelets(rotateFacelets(facelets, rot));
+    if (!st) continue;
+    if (inverted) st = invertState(st);
+    const tw = twistOf(st.co), fl = flipOf(st.eo);
+    const sc = combOfPositions(slicePositions(st.ep));
+    IMP_NODES = 0;
+    IMP_BUDGET = Math.min(6000000, IMP_GLOBAL_LEFT);
+    CAP.limit = 4000000000000; // improvement work is metered via IMP_NODES
+    CAP.attemptLimit = 3000000;
+    let improved = null;
+    const capStart = CAP.nodes;
+    try { improved = improveFrame(st, tw, fl, sc, bestLen); } catch (e) { if (e !== CAP_HIT) throw e; }
+    IMP_GLOBAL_LEFT -= IMP_NODES + (CAP.nodes - capStart);
+    if (improved) {
+      let mapped = axis === 0 ? improved : improved.map((m) => rot.invFaceMap[(m / 3) | 0] * 3 + (m % 3));
+      if (inverted) mapped = invertSequence(mapped);
+      if (mapped.length < bestLen) { best = mapped; bestLen = mapped.length; }
+    }
+  }
+  CAP.limit = savedLimit;
+  CAP.attemptLimit = savedAttemptLimit;
   return best;
 }
 
