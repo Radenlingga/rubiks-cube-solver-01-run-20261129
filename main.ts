@@ -340,6 +340,32 @@ function buildTables() {
       emit(udEdgePermMove[p * 10 + j] * 24 + slicePermStep(sp, m));
     }
   });
+
+  const fm = new Map();
+  fm.set(0, 0);
+  let level = [[0, 0, 0]];
+  for (let d = 1; d <= FRONTIER_DEPTH; d++) {
+    const next = [];
+    for (const [cp, eperm, sp] of level) {
+      for (let j = 0; j < 10; j++) {
+        const m = G1[j];
+        const cp2 = cornerPermMove[cp * 18 + m];
+        const ep2 = udEdgePermMove[eperm * 10 + j];
+        const sp2 = frToBrMove[(GOAL_COMB * 24 + sp) * 18 + m] % 24;
+        const key = (cp2 * 40320 + ep2) * 24 + sp2;
+        if (!fm.has(key)) { fm.set(key, d); next.push([cp2, ep2, sp2]); }
+      }
+    }
+    level = next;
+  }
+  FH_KEYS = new Float64Array(FH_SIZE).fill(-1);
+  FH_DIST = new Int8Array(FH_SIZE).fill(-1);
+  for (const [key, d] of fm) {
+    const h = fhSlot(key);
+    FH_KEYS[h] = key;
+    FH_DIST[h] = d;
+  }
+  FRONTIER = null; // the Map was build-time only; the hash arrays serve lookups
 }
 
 // ---------------------------------------------------------------------------
@@ -406,16 +432,22 @@ function rotateFacelets(s, rot) {
 // The two searches. Both are IDA* over coordinates with the pruning tables
 // above. Moves on the same axis are only ever played in increasing face
 // order, which removes the duplicate orderings of opposite-face pairs
-// without losing any shortest path.
+// without losing any shortest path. Phase 2 visits its moves in increasing
+// child-heuristic order, which finds a completion for a given depth much
+// sooner than the fixed order does.
 // ---------------------------------------------------------------------------
 
-const CAP = { nodes: 0, limit: 9000000 };
+const CAP = { nodes: 0, limit: 24000000, attemptNodes: 0, attemptLimit: 150000 };
 const CAP_HIT = { cap: true };
+const ATTEMPT_HIT = { attempt: true };
 
-function enumPhase1(tw, fl, sc, depth, lastFace, path, onSolution) {
+// Collects the phase-1 solutions of exactly this depth, as move lists, into
+// `out` (at most `maxCollect` of them). Returns true when collection stopped
+// early because the cap was reached.
+function enumPhase1(tw, fl, sc, depth, lastFace, path, out, maxCollect) {
   if (depth === 0) {
-    if (tw === 0 && fl === 0 && sc === GOAL_COMB) return onSolution(path);
-    return false;
+    if (tw === 0 && fl === 0 && sc === GOAL_COMB) out.push(path.slice());
+    return out.length >= maxCollect;
   }
   const h = Math.max(twistSlicePrune[tw * SLICES + sc], flipSlicePrune[fl * SLICES + sc]);
   if (h > depth) return false;
@@ -429,37 +461,157 @@ function enumPhase1(tw, fl, sc, depth, lastFace, path, onSolution) {
     path.push(m);
     const stop = enumPhase1(
       twistMove[tw * 18 + m], flipMove[fl * 18 + m], sliceMove[sc * 18 + m],
-      depth - 1, face, path, onSolution);
+      depth - 1, face, path, out, maxCollect);
     path.pop();
     if (stop) return true;
   }
   return false;
 }
 
-function dfsPhase2(cp, eperm, sp, depth, lastFace, path) {
+// The phase-2 frontier: exact G1 distances of every state within
+// FRONTIER_DEPTH moves of solved, from a plain breadth-first search at
+// startup. Inside the frontier the heuristic below is exact, which is
+// where IDA* otherwise spends most of its nodes; outside it, absence from
+// the frontier is itself a lower bound of FRONTIER_DEPTH + 1.
+let FRONTIER = null;
+const FRONTIER_DEPTH = 7;
+// The frontier hash: open addressing over typed arrays (keys are exact
+// float64 state numbers), far cheaper per lookup than a Map.
+const FH_SIZE = 1 << 21;
+let FH_KEYS = null;
+let FH_DIST = null;
+function fhSlot(key) {
+  const lo = key % 4294967296;
+  const hi = (key / 4294967296) | 0;
+  let h = (Math.imul(lo, 2654435761) ^ Math.imul(hi + 1, 2246822519)) & (FH_SIZE - 1);
+  while (FH_KEYS[h] !== -1 && FH_KEYS[h] !== key) h = (h + 1) & (FH_SIZE - 1);
+  return h;
+}
+function frontierGet(key) {
+  return FH_DIST[fhSlot(key)]; // -1 when absent
+}
+
+// Per-depth scratch for child ordering: no allocation inside the search.
+const KID_H = new Int16Array(24 * 10);
+const KID_M = new Int16Array(24 * 10);
+const KID_CP = new Int32Array(24 * 10);
+const KID_EP = new Int32Array(24 * 10);
+const KID_SP = new Int16Array(24 * 10);
+
+function dfsPhase2(cp, eperm, sp, depth, lastFace, path, lvl) {
   if (depth === 0) return cp === 0 && eperm === 0 && sp === 0;
-  const h = Math.max(cornerSlicePrune[cp * 24 + sp], edgeSlicePrune[eperm * 24 + sp]);
+  if (cp === 0 && eperm === 0 && sp === 0) return false; // solved with moves to
+  // spare: a shorter depth, tried earlier in the caller's ascending loop, is
+  // where this solution belongs
+  let h = Math.max(cornerSlicePrune[cp * 24 + sp], edgeSlicePrune[eperm * 24 + sp]);
   if (h > depth) return false;
-  if (h === 0) return false; // solved with moves to spare: a shorter depth, tried
-  // earlier in the caller's ascending loop, is where this solution belongs
+  if (depth <= FRONTIER_DEPTH) {
+    // Near the goal the exact frontier distance decides; deeper than the
+    // frontier it can never prune (every distance there exceeds the depth
+    // it would need to beat), so the lookup is skipped.
+    const fd = frontierGet((cp * 40320 + eperm) * 24 + sp);
+    h = Math.max(h, fd < 0 ? FRONTIER_DEPTH + 1 : fd);
+    if (h > depth) return false;
+  }
+  const base = lvl * 10;
+  let nk = 0;
   for (let j = 0; j < 10; j++) {
     const m = G1[j];
     const face = (m / 3) | 0;
     if (face === lastFace) continue;
     if (lastFace >= 0 && face % 3 === lastFace % 3 && face < lastFace) continue;
+    const cp2 = cornerPermMove[cp * 18 + m];
+    const ep2 = udEdgePermMove[eperm * 10 + j];
+    const sp2 = frToBrMove[(GOAL_COMB * 24 + sp) * 18 + m] % 24;
+    let h2 = Math.max(cornerSlicePrune[cp2 * 24 + sp2], edgeSlicePrune[ep2 * 24 + sp2]);
+    if (h2 > depth - 1) continue;
+    if (depth - 1 <= FRONTIER_DEPTH) {
+      const fd2 = frontierGet((cp2 * 40320 + ep2) * 24 + sp2);
+      h2 = Math.max(h2, fd2 < 0 ? FRONTIER_DEPTH + 1 : fd2);
+      if (h2 > depth - 1) continue;
+    } else if (h2 < FRONTIER_DEPTH + 1) {
+      h2 = FRONTIER_DEPTH + 1; // ordering only: the true value cannot prune here
+    }
+    // insertion into the small sorted-by-h2 scratch row
+    let k = nk++;
+    while (k > 0 && KID_H[base + k - 1] > h2) {
+      KID_H[base + k] = KID_H[base + k - 1];
+      KID_M[base + k] = KID_M[base + k - 1];
+      KID_CP[base + k] = KID_CP[base + k - 1];
+      KID_EP[base + k] = KID_EP[base + k - 1];
+      KID_SP[base + k] = KID_SP[base + k - 1];
+      k--;
+    }
+    KID_H[base + k] = h2;
+    KID_M[base + k] = m;
+    KID_CP[base + k] = cp2;
+    KID_EP[base + k] = ep2;
+    KID_SP[base + k] = sp2;
+  }
+  for (let k = 0; k < nk; k++) {
     if (++CAP.nodes > CAP.limit) throw CAP_HIT;
+    if (++CAP.attemptNodes > CAP.attemptLimit) throw ATTEMPT_HIT;
+    const m = KID_M[base + k];
     path.push(m);
-    const ok = dfsPhase2(
-      cornerPermMove[cp * 18 + m], udEdgePermMove[eperm * 10 + j],
-      frToBrMove[(GOAL_COMB * 24 + sp) * 18 + m] % 24,
-      depth - 1, face, path);
-    if (ok) return true;
+    if (dfsPhase2(KID_CP[base + k], KID_EP[base + k], KID_SP[base + k], depth - 1, (m / 3) | 0, path, lvl + 1)) return true;
     path.pop();
   }
   return false;
 }
 
+// One phase-2 attempt: complete the phase-1 prefix p1 (whose resulting
+// coordinates are cp, eperm, sp with lower bound lb2) in fewer total moves
+// than bestLen. Returns the full move list, or null.
+function attemptPhase2(p1, cp, eperm, sp, lb2, d1, bestLen) {
+  // A phase-2 opener on phase 1's last face merges with it, saving a move
+  // (or two, when the pair cancels): the bounds account for that.
+  const save = p1.length ? 2 : 0;
+  for (let d2 = lb2; d1 + d2 - save < bestLen; d2++) {
+    const p2 = [];
+    CAP.attemptNodes = 0;
+    let ok = false;
+    try {
+      ok = dfsPhase2(cp, eperm, sp, d2, -1, p2, 0);
+    } catch (e) {
+      if (e === ATTEMPT_HIT) return null; // this completion is too hard; move on
+      throw e;
+    }
+    if (ok) {
+      let full = p1.concat(p2);
+      if (p1.length && p2.length && ((p1[p1.length - 1] / 3) | 0) === ((p2[0] / 3) | 0)) {
+        const face = (p1[p1.length - 1] / 3) | 0;
+        const q = ((p1[p1.length - 1] % 3) + 1 + (p2[0] % 3) + 1) % 4;
+        full = p1.slice(0, -1).concat(q === 0 ? [] : [face * 3 + (q - 1)], p2.slice(1));
+      }
+      return full.length < bestLen ? full : null;
+    }
+  }
+  return null;
+}
+
 // Solve one facelet string; returns a list of move numbers, or null.
+function invertState(st) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) {
+    cp[st.cp[i]] = i;
+    co[st.cp[i]] = (3 - st.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    ep[st.ep[i]] = i;
+    eo[st.ep[i]] = st.eo[i];
+  }
+  return { cp, co, ep, eo };
+}
+
+function invertSequence(moves) {
+  const out = [];
+  for (let i = moves.length - 1; i >= 0; i--) {
+    const m = moves[i];
+    out.push(((m / 3) | 0) * 3 + ((2 - (m % 3)) % 3));
+  }
+  return out;
+}
+
 function solve(facelets) {
   const base = parseFacelets(facelets);
   if (!base) return null;
@@ -468,57 +620,69 @@ function solve(facelets) {
   let best = null;
   let bestLen = 100;
 
-  for (let axis = 0; axis < 3; axis++) {
+  // Six frames: the cube along each of its three axes, and the inverse cube
+  // along each of its three axes. The two-phase tradeoff differs per frame,
+  // so the best total often hides in a frame the first one does not favour.
+  for (let frame = 0; frame < 6; frame++) {
     if (bestLen <= 14) break; // par is at least 14, so this already scores the maximum
+    const axis = frame % 3;
+    const inverted = frame >= 3;
     const rot = ROT[axis];
-    const st = axis === 0 ? base : parseFacelets(rotateFacelets(facelets, rot));
+    let st = axis === 0 ? base : parseFacelets(rotateFacelets(facelets, rot));
     if (!st) continue;
+    if (inverted) st = invertState(st);
     const tw = twistOf(st.co), fl = flipOf(st.eo);
     const sc = combOfPositions(slicePositions(st.ep));
     const lb1 = Math.max(twistSlicePrune[tw * SLICES + sc], flipSlicePrune[fl * SLICES + sc]);
 
+    // Collect this frame's phase-1 endpoints across all useful depths,
+    // deduped by their phase-2 state (the shallowest arrival wins), then
+    // spend the phase-2 budget on the best predicted totals first.
+    const byState = new Map();
     for (let d1 = lb1; d1 <= 13 && d1 < bestLen; d1++) {
-      if (bestLen <= 14) break;
-      const seenPhase2 = new Set();
-      let attempts = 0;
-      const path = [];
+      const raw = [];
       try {
-        enumPhase1(tw, fl, sc, d1, -1, path, (p1) => {
-          // Complete this phase-1 solution in phase 2, if it can improve.
-          let after = st;
-          for (const m of p1) after = applyMoveToState(after, m);
-          const cp = permRank(after.cp);
-          const eperm = permRank(after.ep.slice(0, 8));
-          const sp = frToBrOf(after.ep) % 24;
-          const key = (cp * 40320 + eperm) * 24 + sp;
-          if (seenPhase2.has(key)) return false;
-          seenPhase2.add(key);
-          const lb2 = Math.max(cornerSlicePrune[cp * 24 + sp], edgeSlicePrune[eperm * 24 + sp]);
-          // A phase-2 opener on phase 1's last face merges with it, saving a
-          // move (or two, when the pair cancels): account for that here.
-          if (d1 + lb2 - (p1.length ? 2 : 0) >= bestLen) return false;
-          if (++attempts > 400) return true;
-          for (let d2 = lb2; d1 + d2 - (p1.length ? 2 : 0) < bestLen; d2++) {
-            const p2 = [];
-            if (dfsPhase2(cp, eperm, sp, d2, -1, p2)) {
-              let full = p1.concat(p2);
-              if (p1.length && p2.length && ((p1[p1.length - 1] / 3) | 0) === ((p2[0] / 3) | 0)) {
-                const face = (p1[p1.length - 1] / 3) | 0;
-                const q = ((p1[p1.length - 1] % 3) + 1 + (p2[0] % 3) + 1) % 4;
-                full = p1.slice(0, -1).concat(q === 0 ? [] : [face * 3 + (q - 1)], p2.slice(1));
-              }
-              if (full.length < bestLen) {
-                best = axis === 0 ? full : full.map((m) => rot.invFaceMap[(m / 3) | 0] * 3 + (m % 3));
-                bestLen = full.length;
-              }
-              break;
-            }
-          }
-          return bestLen <= 14;
-        });
+        enumPhase1(tw, fl, sc, d1, -1, [], raw, 250);
       } catch (e) {
         if (e !== CAP_HIT) throw e;
         return best; // budget spent: keep the best solution found anywhere
+      }
+      for (const p1 of raw) {
+        let after = st;
+        for (const m of p1) after = applyMoveToState(after, m);
+        const cp = permRank(after.cp);
+        const eperm = permRank(after.ep.slice(0, 8));
+        const sp = frToBrOf(after.ep) % 24;
+        const key = (cp * 40320 + eperm) * 24 + sp;
+        if (byState.has(key)) continue;
+        const fd0 = frontierGet(key);
+        const lb2 = Math.max(
+          cornerSlicePrune[cp * 24 + sp], edgeSlicePrune[eperm * 24 + sp],
+          fd0 < 0 ? FRONTIER_DEPTH + 1 : fd0);
+        if (d1 + lb2 - (p1.length ? 2 : 0) >= bestLen) continue;
+        byState.set(key, { p1, cp, eperm, sp, lb2, d1 });
+      }
+    }
+    const candidates = [...byState.values()];
+    candidates.sort((a, b) => (a.d1 + a.lb2) - (b.d1 + b.lb2) || a.lb2 - b.lb2);
+    let attempts = 0;
+    for (const cand of candidates) {
+      if (bestLen <= 14) break;
+      if (++attempts > 200) break;
+      let full = null;
+      try {
+        full = attemptPhase2(cand.p1, cand.cp, cand.eperm, cand.sp, cand.lb2, cand.d1, bestLen);
+      } catch (e) {
+        if (e !== CAP_HIT) throw e;
+        return best;
+      }
+      if (full) {
+        let mapped = axis === 0 ? full : full.map((m) => rot.invFaceMap[(m / 3) | 0] * 3 + (m % 3));
+        if (inverted) mapped = invertSequence(mapped);
+        if (mapped.length < bestLen) {
+          best = mapped;
+          bestLen = mapped.length;
+        }
       }
     }
   }
